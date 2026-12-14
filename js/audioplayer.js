@@ -33,6 +33,8 @@ export function getState() {
   return { id: cur.book.id, title: cur.book.title, author: cur.book.author, playing: !el.paused && !el.ended, pos: t, total: cur.total, chapter: c, chapters: cur.ch, speed: cur.speed, track: cur.ti, tracks: cur.book.tracks.length, sleep: sleepState(), book: cur.book, cover: coverUrl };
 }
 export const current = () => cur;
+/** v0.5.27: chapters were changed in the database (detection / undo): re-read them for the loaded book. */
+export async function reloadChapters(id) { if (!cur || cur.book.id !== id) return; const b = await A.getAudiobook(id); if (!b) return; cur.book.chapters = b.chapters; cur.book.chaptersBackup = b.chaptersBackup; Object.assign(cur, layout(cur.book)); cur.lastCi = null; chapterCheck(); updateSession(); emit('state'); }
 
 /* ---------- loading / switching tracks ---------- */
 async function setTrack(i, off, autoplay) {
@@ -232,7 +234,7 @@ function sleepSheet() {
     ...SLEEP_OPTIONS.map(([v, n]) => ({ id: 'sleep-' + v, label: n, checked: !!s && (v === 'chapter' ? s.kind === 'chapter' : false), onClick: () => { setSleep(v); toast(v === 'chapter' ? 'Will pause at the end of this chapter' : `Will pause in ${v} minutes`); } }))]);
 }
 function chaptersSheet() {
-  const s = getState(); const w = sheet('Chapters', () => [h('div', { class: 'list', id: 'chapter-list' }, s.chapters.map((c) => h('button', { class: 'list-item' + (c.i === s.chapter.i ? ' now' : ''), 'data-ch': c.i, onclick: () => { gotoChapter(c.i, true); w.close(); } },
+  const s = getState(); const w = sheet('Chapters', () => [h('div', { class: 'row-actions' }, h('button', { class: 'btn small', id: 'ch-detect', onclick: () => { w.close(); import('./chapterui.js').then((m) => m.detectChapters(s.id)); } }, s.book.chapterScan && s.chapters.length <= 1 ? '✂ Chapters found — review' : '✂ Detect chapters'), s.book.chaptersBackup ? h('button', { class: 'btn small', id: 'ch-undo', onclick: () => { w.close(); import('./chapterui.js').then((m) => m.undoChapters(s.id)); } }, 'Undo detected chapters') : null), h('div', { class: 'list', id: 'chapter-list' }, s.chapters.map((c) => h('button', { class: 'list-item' + (c.i === s.chapter.i ? ' now' : ''), 'data-ch': c.i, onclick: () => { gotoChapter(c.i, true); w.close(); } },
     h('span', { class: 'grow' }, h('span', { class: 'muted small' }, (c.i + 1) + '. '), c.title), h('span', { class: 'muted small' }, fmtTime(c.end - c.start)), c.i === s.chapter.i ? h('span', { class: 'check' }, '▶') : null)))], { tall: true });
   setTimeout(() => w.body.querySelector('.now')?.scrollIntoView({ block: 'center' }), 30);
 }

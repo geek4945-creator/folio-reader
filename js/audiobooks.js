@@ -203,6 +203,7 @@ export function audioBookMenu(b, ctx) {
     ]),
     { label: 'Change cover…', id: 'audio-menu-cover', onClick: () => openCoverEditor('audio', b.id, { onDone: rerender }) },
     { label: 'Move to shelf…', id: 'audio-menu-shelf', onClick: () => shelfSheet(b, ctx) },
+    !b.external ? { label: '✂  Detect chapters…', id: 'audio-menu-chapters', onClick: () => import('./chapterui.js').then((m) => m.detectChapters(b.id)) } : null,
     { label: '📖  Find my place (ebook)…', id: 'audio-menu-findplace', onClick: () => import('./findplace.js').then((m) => m.openFindPlace({ audioId: b.id })) },
     ...Loans.loanMenuItems('audio', b, rerender),
     A.hasUrls(b) ? (A.isDownloaded(b) ? { label: 'Remove offline copy', id: 'audio-menu-rmdl', onClick: async () => { await A.removeDownload(b.id); toast('Offline copy removed'); rerender(); } } : { label: 'Download for offline', id: 'audio-menu-dl', onClick: async () => { await downloadWithToast(b.id); rerender(); } }) : null,
@@ -237,6 +238,7 @@ export async function handleAudioFiles(files, { ask = true } = {}) {
   const res = await A.importAudioFiles(files, mode);
   if (res.drm.length) sheet('Copy-protected audiobook' + (res.drm.length > 1 ? 's' : ''), () => [h('p', { id: 'audio-drm-msg' }, res.drm.length === 1 ? '“' + res.drm[0] + '” is copy-protected, so Folio can’t import it.' : res.drm.length + ' items are copy-protected, so Folio can’t import them:'),
     ...(res.drm.length > 1 ? [h('ul', null, ...res.drm.map((n) => h('li', null, n)))] : []), h('p', { class: 'muted' }, A.COPY_PROTECTED_MSG), h('button', { class: 'btn primary block', onclick: () => { $('#overlay').replaceChildren(); $('#overlay').hidden = true; openAudioSources(); } }, 'Find free audiobooks')]);
+  if (res.ok.length) import('./chapterui.js').then((m) => m.autoAfterImport(res.ok)).catch(() => {});
   if (res.ok.length) toast(`Imported ${res.ok.length} audiobook${res.ok.length > 1 ? 's' : ''}` + (res.errs.length ? `, ${res.errs.length} failed` : ''), 3500);
   else if (res.errs.length) toast(res.errs[0], 6000); else if (!res.drm.length) toast('Nothing to import', 3000); else $('#toast').hidden = true;
   if (res.errs.length && res.ok.length) toast(res.errs[0], 5200);

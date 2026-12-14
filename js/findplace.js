@@ -62,6 +62,8 @@ async function engineFor(book) {
     destroy() { try { epub.destroy(); } catch { /* ignore */ } engines.delete(book.id); } };
   engines.set(book.id, e); return e;
 }
+/** v0.5.27: the ebook's chapter list (title + fraction of the text) for chapter detection. */
+export async function ebookChapterList(book) { const e = await engineFor(book); const list = e.chapters.map((c) => ({ title: c.title, frac: c.frac })); e.destroy(); return list; }
 export const dropEngines = () => { for (const e of [...engines.values()]) e.destroy(); };
 
 /* ---------- audio side ---------- */
@@ -172,6 +174,7 @@ export async function openFindPlace({ bookId, audioId }) {
         h('button', { class: 'btn small', id: 'fp-change', onclick: () => { st.changing = true; render(); } }, 'Change…'), ' ',
         h('button', { class: 'btn small danger', id: 'fp-unlink', onclick: async () => { await L.unlink(book, audio); toast('Unlinked'); render(); } }, 'Unlink')),
       h('p', { class: 'muted small' }, 'These positions are estimates: narration speed, front matter and cut chapters make audio and text drift. Use the nudge buttons to fine-tune.'),
+      map.method === 'percent' && !audio.external ? h('div', { class: 'fp-box', id: 'fp-chapters-offer' }, h('p', { class: 'small' }, 'This audiobook’s chapters don’t line up with the ebook’s, so these positions are only an overall percentage.'), h('button', { class: 'btn', id: 'fp-detect', onclick: () => { w.close(); import('./chapterui.js').then((m) => m.detectChapters(audio.id)); } }, '✂ Detect chapters from the audio')) : null,
       aBox, bBox, cBox);
     paintA(); paintB(); paintC();
     window.__findplace = { st, map, ai, eng, book, audio };
