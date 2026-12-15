@@ -449,3 +449,4 @@ body.reading #appupd-banner { display:none; }
 .cd-bar { height:.5rem; border-radius:.3rem; background:var(--border); overflow:hidden; margin:.5rem 0; } .cd-bar i { display:block; height:100%; width:0; background:var(--accent, #4a8); transition:width .25s; }
 .cd-pill { position:fixed; left:50%; transform:translateX(-50%); bottom:calc(4.5rem + env(safe-area-inset-bottom)); z-index:60; background:var(--card, #222); color:inherit; border:1px solid var(--border); border-radius:2rem; padding:.3rem .5rem .3rem .9rem; font-size:.85rem; box-shadow:0 2px 10px rgba(0,0,0,.3); } .cd-pill[hidden] { display:none; }
 .cd-row { display:flex; align-items:center; gap:.5rem; } .cd-play.on { background:var(--accent, #4a8); color:#fff; }
+.cd-tick { display:flex; align-items:center; padding:.2rem; } .cd-tick input { width:1.25rem; height:1.25rem; } .cd-q { color:#d9822b; font-weight:700; } .cd-unsure .grow { opacity:.8; }

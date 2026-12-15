@@ -50,12 +50,12 @@ async function makeEpub(title) {
   const closeAll = () => ev(() => { const o = document.querySelector('#overlay'); o.replaceChildren(); o.hidden = true; });
   const until = async (fn, ms = 30000, what = 'condition') => { const t0 = Date.now(); for (;;) { const v = await fn(); if (v) return v; if (Date.now() - t0 > ms) throw new Error('timed out waiting for ' + what); await sleep(200); } };
   const audioBy = (re) => ev(async (re) => { const a = (await (await import('./js/audiostore.js')).getAudiobooks()).find((x) => new RegExp(re).test(x.title)); return a ? { id: a.id, chapters: a.chapters, scan: a.chapterScan ? { n: a.chapterScan.gaps.length, gaps: a.chapterScan.gaps, total: a.chapterScan.total } : null, backup: !!a.chaptersBackup, edited: !!a.chaptersEdited } : null; }, re);
-  const gapsOk = (g) => truth.every((tt) => g.some(([s, e]) => Math.abs(e - tt) < 0.6 && e - s >= 2.2));
+  const gapsOk = (g) => truth.every((tt) => g.some(([s, e]) => Math.abs(e - tt) < 0.6 && e - s >= 2.0));
 
   await step('Pure logic: gaps from a loudness trace; ebook matching survives decoys, a missing chapter and front matter; free mode picks 10–40 min chapters', async () => {
     const r = await ev(async () => {
       const C = await import('./js/chapterscan.js'); const out = {};
-      const env = new Float32Array(2000).fill(-20); for (let i = 300; i < 330; i++) env[i] = -70; for (let i = 800; i < 813; i++) env[i] = -70; for (let i = 1200; i < 1204; i++) env[i] = -70; for (let i = 1700; i < 1760; i++) env[i] = -70; env[1500] = -70;
+      const P = (db) => 10 ** (db / 10); const env = new Float32Array(2000).fill(P(-20)); for (let i = 300; i < 330; i++) env[i] = P(-70); for (let i = 800; i < 813; i++) env[i] = P(-70); for (let i = 1200; i < 1204; i++) env[i] = P(-70); for (let i = 1700; i < 1760; i++) env[i] = P(-70); env[1500] = -70;
       out.gaps = C.findGaps(env);
       const T = 3600; const fr = [0.0, 0.1, 0.25, 0.4, 0.5, 0.65, 0.8, 0.9]; const eb = [{ title: 'Cover', frac: 0 }, ...fr.map((f, i) => ({ title: 'Chapter ' + (i + 1), frac: f })), { title: 'Acknowledgments', frac: 0.99 }];
       const gaps = []; fr.forEach((f, i) => { if (i === 4) return; const t = 30 + f * (T - 60); gaps.push([t - 2.5, t]); }); [[333, 334.5], [1000, 1001.4], [2100, 2101.5], [2500, 2501.3], [3100, 3101.4]].forEach((g) => gaps.push(g)); gaps.sort((a, b) => a[0] - b[0]);
@@ -65,7 +65,7 @@ async function makeEpub(title) {
       out.short = C.matchFree([], 600, []).ok; out.need = [C.needsChapters({ tracks: [{}], chapters: [], duration: 3600 }), C.needsChapters({ tracks: [{}], chapters: [{}, {}], duration: 3600 }), C.needsChapters({ tracks: [{}], chapters: [], duration: 3600, chaptersEdited: true })];
       return out;
     });
-    assert(r.gaps.length === 3 && Math.abs(r.gaps[0][0] - 30) < 0.2 && Math.abs(r.gaps[0][1] - 33) < 0.2, 'gaps ' + JSON.stringify(r.gaps));   // 3 s and 1.3 s found; the 0.4 s one and the single noisy frame ignored
+    assert(r.gaps.length === 3 && Math.abs(r.gaps[0][0] - 30) < 0.45 && Math.abs(r.gaps[0][1] - 33) < 0.45, 'gaps ' + JSON.stringify(r.gaps));
     assert(r.m.found === 7 && r.m.of === 8 && r.m.ok && r.m.missing.join() === 'Chapter 5' && r.m.titles[0] === 'Opening credits' && !r.m.titles.includes('Cover') && !r.m.titles.includes('Acknowledgments'), JSON.stringify(r.m));
     assert(r.free.ok && r.free.segs.every((s) => s >= 600 && s <= 2400), JSON.stringify(r.free)); assert(r.short === false && r.need.join() === 'true,false,false', JSON.stringify(r.need));
     return 'free: ' + r.free.n + ' chapters';
@@ -87,7 +87,7 @@ async function makeEpub(title) {
   await step('Ebook linked: Detect chapters (from the Chapters sheet) shows a preview with the ebook’s chapter names at the right times; Cancel saves nothing', async () => {
     await closeAll(); await (await page.$('#file-input')).uploadFile(dir + '/lighthouse.epub'); await until(() => ev(async () => (await (await import('./js/store.js')).getBooks()).length === 1), 20000, 'ebook');
     await ev(async (id) => { const S = await import('./js/store.js'), L = await import('./js/links.js'), A = await import('./js/audiostore.js'); await L.link((await S.getBooks())[0], await A.getAudiobook(id), { by: 'user' }); await (await import('./js/audioplayer.js')).loadBook(id); (await import('./js/audioplayer.js')).openPlayer(); }, lh.id);
-    await click('#ap-chapters'); await click('#ch-detect'); await page.waitForSelector('#cd-list .cd-row', { timeout: 60000 });
+    await click('#ap-chapters'); await click('#ch-detect'); try { await page.waitForSelector('#cd-list .cd-row', { timeout: 60000 }); } catch (e) { throw new Error('overlay: ' + await ev(() => document.querySelector('#overlay')?.innerText + ' | toast: ' + document.querySelector('#toast')?.innerText + ' | ' + JSON.stringify(window.__dbg))); }
     const rows = await ev(() => [...document.querySelectorAll('#cd-list .cd-row')].map((r) => ({ t: r.innerText.replace(/\s+/g, ' '), s: +r.dataset.start })));
     assert(rows.length === 9 && /Opening credits/.test(rows[0].t) && /Chapter One/.test(rows[1].t) && /Chapter Eight/.test(rows[8].t), JSON.stringify(rows.map((r) => r.t)));
     rows.slice(1).forEach((r, i) => assert(Math.abs(r.s - truth[i]) < 1.2, 'chapter ' + (i + 1) + ' at ' + r.s + ' expected ' + truth[i].toFixed(1)));

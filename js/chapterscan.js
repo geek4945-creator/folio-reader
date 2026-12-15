@@ -17,7 +17,7 @@ function addEnvelope(env, buf, t0) {
   for (let f = 0; f < frames; f++) {
     let s = 0; const a = f * hopS, b = a + hopS;
     for (let c = 0; c < ch; c++) { const d = chans[c]; let q = 0; for (let i = a; i < b; i++) q += d[i] * d[i]; s += q; }
-    const rms = Math.sqrt(s / (hopS * ch)); const idx = base + f; if (idx >= 0 && idx < env.length) env[idx] = 20 * Math.log10(rms + 1e-6);
+    const rms = Math.sqrt(s / (hopS * ch)); const idx = base + f; if (idx >= 0 && idx < env.length) env[idx] = rms * rms;   // v0.5.28: linear power; findGaps smooths it over time first
   }
 }
 let dctx = null;
@@ -138,30 +138,62 @@ export async function scanBook(book, getBlob, ctl) {
     await scanTrack(blob, tr, env, offs[i], { get cancelled() { return ctl.cancelled; }, progress: (sec) => ctl.progress && ctl.progress(Math.min(1, (base + Math.min(sec, dur)) / total)) });
     done += dur;
   }
-  return { total, gaps: findGaps(env), sig: sigOf(book), v: 1, at: Date.now() };
+  return { total, gaps: findGaps(env), sig: sigOf(book), v: SCAN_V, at: Date.now() };
 }
 export const sigOf = (b) => b.tracks.map((t) => Math.round(t.duration || 0)).join(',');
 
-/* ---------------- silences ---------------- */
-/** env: dB per HOP (NaN = not decoded). Returns [[start, end]] seconds for silences ≥ SOFT_GAP, using a threshold adapted to this recording. */
+/* ---------------- silences (v0.5.28) ---------------- */
+export const SCAN_V = 2;
+const MIN_SIL = 0.4;                 // shortest pause recorded
+/** Where a chapter starting after this silence begins: at the END of the silence, 0.3 s before the narrator speaks again, so the chapter announcement is included. */
+const startOf = (g) => Math.max(g[1] - 0.3, g[0] + 0.1);
+/**
+ * env: mean power per HOP (NaN = not decoded).
+ * Returns [[start, end]] seconds for pauses >= MIN_SIL.
+ *  - power is smoothed over 0.5 s (a breath dip or a consonant inside a word can't open or close a pause),
+ *  - the noise floor is a low percentile of the smoothed level and the threshold sits a little above it, always well below speech,
+ *  - hysteresis: a pause starts below the low threshold and only ends above a higher one,
+ *  - hangover: speech must last >= 0.4 s to end a pause, and quiet must last >= 0.3 s before a pause counts as started.
+ */
 export function findGaps(env) {
-  const v = []; for (const x of env) if (x === x) v.push(x); if (v.length < 50) return [];
-  const sorted = Float32Array.from(v).sort(); const hi = sorted[Math.floor(sorted.length * 0.9)], lo0 = sorted[Math.floor(sorted.length * 0.03)];
-  if (hi - lo0 < 12) return [];   // no real quiet parts
-  const lo = Math.max(lo0, hi - 50), thr = lo + 0.35 * (hi - lo); const out = []; let s = -1;
-  const quiet = (i) => !(env[i] >= thr);   // NaN (not decoded) counts as quiet: harmless, it is just an unknown stretch
-  for (let i = 0; i <= env.length; i++) {
-    const q = i < env.length && (quiet(i) || (i + 1 < env.length && i > 0 && s >= 0 && quiet(i + 1) && quiet(i - 1)));   // one noisy frame inside a pause doesn't end it
-    if (q && s < 0) s = i; else if (!q && s >= 0) { if ((i - s) * HOP >= SOFT_GAP) out.push([+(s * HOP).toFixed(2), +(i * HOP).toFixed(2)]); s = -1; }
+  const n = env.length; if (n < 50) return [];
+  const W = 2; const sm = new Float32Array(n);   // +/-2 frames = 0.5 s window
+  for (let i = 0; i < n; i++) { let s = 0, k = 0; for (let j = Math.max(0, i - W); j <= Math.min(n - 1, i + W); j++) if (env[j] === env[j]) { s += env[j]; k++; } sm[i] = k ? 10 * Math.log10(s / k + 1e-12) : NaN; }
+  const v = []; for (const x of sm) if (x === x) v.push(x); if (v.length < 50) return [];
+  const sorted = Float32Array.from(v).sort(); const pct = (q) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))];
+  const speech = pct(0.8); let floor = pct(0.05);
+  if (speech - floor < 10) floor = pct(0.01);   // few pauses in the whole book: look lower
+  if (speech - floor < 10) return [];   // no real quiet parts in this recording
+  const lo = floor + Math.min(8, Math.max(4, 0.2 * (speech - floor))); const hi = lo + 4;
+  const quietLo = (i) => sm[i] < lo, loudHi = (i) => !(sm[i] < hi);   // NaN counts as quiet
+  const out = []; let inPause = false, s = 0, run = 0, runStart = 0;
+  for (let i = 0; i < n; i++) {
+    if (!inPause) {
+      if (quietLo(i)) { if (!run) runStart = i; run++; if (run >= 3) { inPause = true; s = runStart; run = 0; } } else run = 0;
+    } else {
+      if (loudHi(i)) { if (!run) runStart = i; run++; if (run >= 4) { inPause = false; const e = runStart; if ((e - s) * HOP >= MIN_SIL) out.push([+(s * HOP).toFixed(2), +(e * HOP).toFixed(2)]); run = 0; } } else run = 0;
+    }
   }
+  if (inPause && (n - s) * HOP >= MIN_SIL) out.push([+(s * HOP).toFixed(2), +(n * HOP).toFixed(2)]);
   return out;
 }
-/** Where a chapter starting after this silence should begin: just before the narrator starts speaking again, so the announcement is included. */
-const startOf = (g) => Math.max(g[0] + 0.5 * (g[1] - g[0]), g[1] - 0.4);
-function candidates(gaps, total, strongOnly, boundaries = []) {
-  const c = []; for (const g of gaps) { const len = g[1] - g[0]; if (strongOnly && len < MIN_GAP) continue; const t = startOf(g); if (t < 1 || t > total - 5) continue; c.push({ t, len }); }
-  for (const b of boundaries) if (b > 1 && b < total - 5) { const near = c.find((x) => Math.abs(x.t - b) < 1.5); if (near) near.boundary = true; else c.push({ t: b, len: 2, boundary: true }); }
-  return c.sort((a, b) => a.t - b.t);
+/**
+ * Which pauses are chapter-level, judged per book: chapter pauses are clearly longer than the book's usual paragraph pause.
+ * Returns { strong, weak, thr, para }.
+ */
+export function classifyGaps(gaps, total, boundaries = []) {
+  const lens = gaps.map((g) => g[1] - g[0]).filter((l) => l >= MIN_SIL).sort((a, b) => a - b);
+  const q = (arr, p) => (arr.length ? arr[Math.min(arr.length - 1, Math.floor(arr.length * p))] : 0);
+  const shorts = lens.filter((l) => l < 1.5); const para = shorts.length >= 3 ? q(shorts, 0.5) : Math.min(lens.length ? q(lens, 0.25) : 0, 0.9);   // typical paragraph / breath pause; if the book has almost no short pauses, assume a normal ~0.9 s one                       // the typical (paragraph / sentence) pause of this book
+  let thr = Math.max(1.6, 1.8 * para);
+  const strong = [], weak = [];
+  for (const g of gaps) { const len = g[1] - g[0]; const t = startOf(g); if (t < 1 || t > total - 5) continue; (len >= thr ? strong : weak).push({ t, len, gs: g[0], ge: g[1] }); }
+  // too few chapter-level pauses for a long book and the threshold is strict: relax a little, but never below 1.4 s and never below 1.5 x the typical pause
+  if (strong.length < Math.max(2, total / 2400) && thr > 1.4) { const t2 = Math.max(1.4, 1.5 * para); for (let k = weak.length - 1; k >= 0; k--) if (weak[k].len >= t2) strong.push(...weak.splice(k, 1)); strong.sort((a, b) => a.t - b.t); thr = t2; }
+  // file boundaries of a multi-file book count as a hint only when the join itself sits inside a pause
+  for (const b of boundaries) { if (!(b > 1 && b < total - 5)) continue; const near = strong.find((x) => Math.abs(x.ge - b) < 1.5 || Math.abs(x.t - b) < 1.5); if (near) { near.boundary = true; continue; } }
+  for (const c of strong) c.margin = c.len / thr;   // how clearly chapter-level
+  return { strong: strong.sort((a, b) => a.t - b.t), weak, thr, para };
 }
 
 /* ---------------- ebook chapter list → the chapters an audiobook would have ---------------- */
@@ -174,10 +206,10 @@ export function cleanEbookChapters(list, total) {
   return out;
 }
 
-/* ---------------- matching ---------------- */
+/* ---------------- matching (v0.5.28: only chapter-level pauses; an ebook chapter with no real pause nearby is left unmatched) ---------------- */
 function dp(cands, pred, tol, maxDev, skipPen) {
   const n = pred.length, m = cands.length; const INF = 1e18;
-  const cost = (i, j) => { if (cands[j].virtual && i > 0) return INF; const d = Math.abs(cands[j].t - pred[i]); if (d > maxDev) return INF; const bonus = 2 * Math.min(1, Math.max(0, (cands[j].len - SOFT_GAP) / 3)) + (cands[j].boundary ? 0.8 : 0); return (d / tol) ** 2 - bonus; };
+  const cost = (i, j) => { if (cands[j].virtual && i > 0) return INF; const d = Math.abs(cands[j].t - pred[i]); if (d > maxDev) return INF; const bonus = 1.2 * Math.min(1, Math.max(0, (cands[j].margin || 1) - 1)) + (cands[j].boundary ? 0.6 : 0); return (d / tol) ** 2 - bonus; };
   const H = []; for (let i = 0; i <= n; i++) H.push(new Float64Array(m + 1)); const ch = []; for (let i = 0; i <= n; i++) ch.push(new Uint8Array(m + 1));
   for (let i = 0; i < n; i++) {
     H[i + 1][0] = H[i][0] + skipPen; ch[i + 1][0] = 2;
@@ -190,7 +222,7 @@ function dp(cands, pred, tol, maxDev, skipPen) {
   while (i > 0) { if (j === 0) { i--; continue; } const c = ch[i][j]; if (c === 0) j--; else if (c === 1) { pick[i - 1] = j - 1; i--; j--; } else i--; }
   return pick;
 }
-function fit(points) {   // least squares t = a + b·x with one outlier pass
+function fit(points) {   // least squares t = a + b*x with one outlier pass
   const run = (pts) => { const n = pts.length; let sx = 0, sy = 0, sxx = 0, sxy = 0; for (const [x, y] of pts) { sx += x; sy += y; sxx += x * x; sxy += x * y; } const den = n * sxx - sx * sx; if (!den) return null; const b = (n * sxy - sx * sy) / den; return { a: (sy - b * sx) / n, b }; };
   let f = run(points); if (!f || points.length < 4) return f;
   const res = points.map(([x, y]) => Math.abs(y - (f.a + f.b * x))); const med = [...res].sort((p, q) => p - q)[Math.floor(res.length / 2)];
@@ -198,45 +230,61 @@ function fit(points) {   // least squares t = a + b·x with one outlier pass
 }
 /**
  * gaps: [[s,e]], total seconds, ebook: [{title, frac}], boundaries: track starts (seconds).
- * Returns { chapters: [{title, start, found}], found, of, quality, mode: 'ebook' }.
+ * Returns { chapters: [{title, start, found, sure}], found, of, mode: 'ebook' }. Only chapter-level pauses are ever used.
  */
 export function matchEbook(gaps, total, ebookChapters, boundaries = []) {
   const eb = cleanEbookChapters(ebookChapters, total); const n = eb.length;
-  if (n < 2) return { chapters: [], found: 0, of: n, mode: 'ebook', note: 'The ebook’s table of contents has fewer than two chapters.' };
-  let cands = candidates(gaps, total, true, boundaries); if (cands.length < n * 1.2) cands = candidates(gaps, total, false, boundaries);
-  cands.unshift({ t: 0, len: 1.5, virtual: true });   // chapter 1 may start at the very beginning
+  if (n < 2) return { chapters: [], found: 0, of: n, mode: 'ebook', note: 'The ebook\u2019s table of contents has fewer than two chapters.' };
+  const cl = classifyGaps(gaps, total, boundaries); const cands = cl.strong.map((c) => ({ ...c }));
+  cands.unshift({ t: 0, len: 3, margin: 1.5, virtual: true });   // chapter 1 may start at the very beginning
   const F0 = eb[0].frac, span = Math.max(0.05, 1 - F0); let a = 0, b = total / span;   // first guess: the audio is the ebook read at an even pace
-  let pick = [];
+  const avgCh = total / n;
+  let pick = [], pred = [];
   for (let pass = 0; pass < 3; pass++) {
-    const pred = eb.map((c) => a + b * (c.frac - F0)); const loose = pass === 0;
-    pick = dp(cands, pred, loose ? Math.max(40, 0.01 * total) : Math.max(25, 0.004 * total), loose ? Math.max(120, 0.04 * total) : Math.max(70, 0.012 * total), 6);
+    pred = eb.map((c) => a + b * (c.frac - F0)); const loose = pass === 0;
+    const tol = loose ? Math.max(60, 0.012 * total) : Math.max(30, 0.004 * total);
+    const maxDev = loose ? Math.max(150, 0.35 * avgCh, 0.05 * total) : Math.max(45, 0.22 * avgCh);
+    pick = dp(cands, pred, tol, maxDev, 5);
+    if (pick[0] >= 0 && cands[pick[0]].virtual) {   // chapter 1: if a chapter-level pause comes soon after the start (after opening credits), the chapter starts there, not at 0
+      const lim = Math.min(240, 0.5 * ((pred[1] ?? total) - pred[0])); let bj = -1; cands.forEach((c, k) => { if (!c.virtual && c.t <= lim && (bj < 0 || c.t < cands[bj].t)) bj = k; });
+      if (bj >= 0 && !pick.slice(1).includes(bj)) pick[0] = bj;
+    }
     const pts = []; pick.forEach((j, i) => { if (j >= 0 && !(cands[j].virtual && i > 0)) pts.push([eb[i].frac - F0, cands[j].t]); });
     if (pts.length < 3) break; const f = fit(pts); if (!f || !(f.b > 0)) break; a = f.a; b = f.b;
   }
-  const chapters = []; let found = 0; const used = new Set();
-  pick.forEach((j, i) => { if (j >= 0 && !used.has(j) && !(cands[j].virtual && i > 0)) { used.add(j); chapters.push({ title: eb[i].title, start: cands[j].t, found: true }); found++; } });
-  // quality: how steady is the pace between matched chapters (seconds of audio per 1% of the text)?
-  const need = Math.max(2, Math.ceil(n * 0.5));
-  const res = { chapters, found, of: n, mode: 'ebook', ok: found >= need, missing: eb.filter((_, i) => pick[i] < 0).map((c) => c.title) };
-  if (!res.ok) res.note = found < 2 ? 'Couldn’t find reliable chapter breaks in this recording (it may have little silence between chapters).' : 'Only ' + found + ' of the ebook’s ' + n + ' chapters could be found with confidence.';
-  if (chapters.length && chapters[0].start > 5) chapters.unshift({ title: 'Opening credits', start: 0, found: true, extra: true });
+  const chapters = []; let found = 0; const used = new Set(); const sureTol = Math.max(20, 0.08 * avgCh);
+  pick.forEach((j, i) => {
+    if (j < 0 || used.has(j)) return;
+    used.add(j);
+    if (cands[j].virtual) { if (i === 0) chapters.push({ title: eb[0].title, start: 0, found: true, sure: true }); return; }
+    const c = cands[j]; const d = Math.abs(c.t - pred[i]);
+    // confident: clearly longer than the threshold, close to where the ebook expects it, and no other chapter-level pause competing nearby
+    const rivals = cands.filter((x, k) => k !== j && !x.virtual && Math.abs(x.t - pred[i]) <= Math.max(d * 1.6, d + 15)).length;
+    const sure = c.len >= cl.thr && c.len >= 1.6 * Math.max(cl.para, 0.3) && d <= sureTol && rivals === 0;
+    chapters.push({ title: eb[i].title, start: c.t, found: true, sure, off: Math.round(d) }); found++;
+  });
+  const need = Math.max(2, Math.ceil(n * 0.4));
+  const res = { chapters, found, of: n, mode: 'ebook', ok: found >= need, missing: eb.filter((_, i) => pick[i] < 0 || (cands[pick[i]] && cands[pick[i]].virtual && i > 0)).map((c) => c.title), thr: cl.thr };
+  if (!res.ok) res.note = found < 2 ? 'Couldn\u2019t find reliable chapter breaks in this recording (it may have little silence between chapters).' : 'Only ' + found + ' of the ebook\u2019s ' + n + ' chapters could be matched to a clear pause.';
+  if (chapters.length && chapters[0].start > 5) chapters.unshift({ title: 'Opening credits', start: 0, found: true, sure: true, extra: true });
   return res;
 }
-/** No ebook: the clearest silences, chapters of roughly 10–40 minutes. */
+/** No ebook: the clearest chapter-level pauses, chapters of roughly 10-40 minutes. */
 export function matchFree(gaps, total, boundaries = []) {
   if (total < 15 * 60) return { chapters: [], found: 0, of: 0, mode: 'free', ok: false, note: 'This audiobook is under 15 minutes, which is too short to split into chapters.' };
-  let cands = candidates(gaps, total, true, boundaries); if (cands.length < total / 2400) cands = candidates(gaps, total, false, boundaries);
-  const pts = [{ t: 0, len: 0 }, ...cands, { t: total, len: 0, end: true }];
+  const cl = classifyGaps(gaps, total, boundaries); const cands = cl.strong;
+  const pts = [{ t: 0, len: 0, margin: 2 }, ...cands, { t: total, len: 0, end: true }];
   for (const [mn, mx] of [[10 * 60, 40 * 60], [6 * 60, 60 * 60], [3 * 60, 120 * 60]]) {
     const best = new Float64Array(pts.length).fill(-1e18), prev = new Int32Array(pts.length).fill(-1); best[0] = 0;
     for (let j = 1; j < pts.length; j++) for (let i = 0; i < j; i++) { const seg = pts[j].t - pts[i].t; if (best[i] < -1e17 || seg < (pts[j].end ? Math.min(mn, 120) : mn) || seg > mx) continue;
-      const score = best[i] + (pts[j].end ? 0 : Math.min(pts[j].len, 5) + (pts[j].boundary ? 3 : 0)) - ((seg - 25 * 60) / 600) ** 2 * 0.5; if (score > best[j]) { best[j] = score; prev[j] = i; } }
+      const score = best[i] + (pts[j].end ? 0 : Math.min(pts[j].len, 6) + (pts[j].boundary ? 2 : 0)) - ((seg - 25 * 60) / 600) ** 2 * 0.5; if (score > best[j]) { best[j] = score; prev[j] = i; } }
     const last = pts.length - 1; if (prev[last] < 0) continue;
     const idx = []; for (let k = prev[last]; k > 0; k = prev[k]) idx.unshift(k);
-    const chapters = [{ title: 'Chapter 1', start: 0, found: true }]; idx.forEach((k, q) => chapters.push({ title: 'Chapter ' + (q + 2), start: pts[k].t, found: true }));
+    const chapters = [{ title: 'Chapter 1', start: 0, found: true, sure: true }];
+    idx.forEach((k, q) => { const c = pts[k]; const near = cands.filter((x) => x !== c && Math.abs(x.t - c.t) < 90).length; chapters.push({ title: 'Chapter ' + (q + 2), start: c.t, found: true, sure: c.len >= cl.thr * 1.15 && near === 0 }); });
     return { chapters, found: chapters.length, of: chapters.length, mode: 'free', ok: chapters.length >= 2 };
   }
-  return { chapters: [], found: 0, of: 0, mode: 'free', ok: false, note: 'Couldn’t find clear pauses to split this recording into chapters.' };
+  return { chapters: [], found: 0, of: 0, mode: 'free', ok: false, note: 'Couldn\u2019t find clear pauses between chapters in this recording.' };
 }
 /** The scan should run on import when the audiobook has no real chapters. */
 export const needsChapters = (b) => !!b && !b.external && !b.chaptersEdited && (b.tracks || []).length > 0 && (b.chapters || []).length <= 1 && (b.duration || b.tracks.reduce((a, t) => a + (t.duration || 0), 0)) >= (+globalThis.__chapterMinSec || 20 * 60);

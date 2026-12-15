@@ -22,7 +22,7 @@ function progressUi(title, { pill = false, onCancel }) {
 
 /** Cached scan if it still matches the files, else scan now (null when cancelled / failed). */
 async function getScan(book, { pill }) {
-  if (book.chapterScan && book.chapterScan.v === 1 && book.chapterScan.sig === C.sigOf(book)) return book.chapterScan;
+  if (book.chapterScan && book.chapterScan.v === C.SCAN_V && book.chapterScan.sig === C.sigOf(book)) return book.chapterScan;
   const ctl = { cancelled: false, progress: (f) => p.set('Listening for chapter breaks…', f) }; const p = progressUi(pill ? 'Finding chapters in “' + book.title + '”' : 'Detecting chapters', { pill, onCancel: () => { ctl.cancelled = true; } });
   try {
     const scan = await C.scanBook(book, (i) => A.getTrackBlob(book, i), ctl); p.close();
@@ -42,7 +42,9 @@ async function previewAt(book, t, btn) {
 }
 
 /* ---------- preview + save ---------- */
-async function saveChapters(id, result, ebookTitle) {
+async function saveChapters(id, result, ebookTitle, chosen) {
+  if (chosen) result = { ...result, chapters: chosen };
+
   const b = await A.getAudiobook(id); if (!b) return;
   b.chaptersBackup = { chapters: b.chapters || [], edited: !!b.chaptersEdited, auto: b.chaptersAuto || null, at: Date.now() };
   b.chapters = result.chapters.map((c) => ({ title: c.title, ...C.toTrackTime(b, c.start) }));
@@ -55,16 +57,25 @@ export async function undoChapters(id) {
   b.chapters = b.chaptersBackup.chapters; b.chaptersEdited = !!b.chaptersBackup.edited; b.chaptersAuto = b.chaptersBackup.auto || null; delete b.chaptersBackup; await A.saveAudiobook(b); await reloadChapters(id); toast('Chapters put back as they were'); return true;
 }
 function previewSheet(book, result, ebookTitle, extra) {
-  const rows = result.chapters.map((c, i) => { const btn = h('button', { class: 'btn small cd-play', 'aria-label': 'Listen from here', onclick: () => previewAt(book, c.start, btn) }, '▶');
-    return h('div', { class: 'list-item cd-row', dataset: { i, start: c.start.toFixed(1) } }, btn, h('span', { class: 'grow' }, h('span', { class: 'muted small' }, (i + 1) + '. '), c.title), h('span', { class: 'muted small cd-time' }, fmtTime(c.start))); });
+  // v0.5.28: every row has a tick box. Confident chapters are ticked; uncertain ones ("?") are unticked, and she can tick or untick any row.
+  const boxes = [];
+  const rows = result.chapters.map((c, i) => { const btn = h('button', { class: 'btn small cd-play', 'aria-label': 'Listen from here', onclick: () => previewAt(book, c.start, btn) }, '\u25b6');
+    const sure = c.sure !== false; const cb = h('input', { type: 'checkbox', class: 'cd-use', checked: sure, 'aria-label': 'Use this chapter', onchange: updateBtn }); boxes.push(cb);
+    return h('div', { class: 'list-item cd-row' + (sure ? '' : ' cd-unsure'), dataset: { i, start: c.start.toFixed(1), sure: sure ? 1 : 0 } }, h('label', { class: 'cd-tick' }, cb), btn, h('span', { class: 'grow' }, h('span', { class: 'muted small' }, (i + 1) + '. '), c.title, sure ? null : h('span', { class: 'cd-q', title: 'Not sure about this one' }, ' ?')), h('span', { class: 'muted small cd-time' }, fmtTime(c.start))); });
+  const accept = h('button', { class: 'btn primary', id: 'cd-accept' }, 'Accept');
+  function updateBtn() { const k = boxes.filter((b) => b.checked).length; accept.textContent = 'Accept ' + k + ' ticked'; accept.disabled = k < 1; }
+  accept.onclick = async () => { const chosen = result.chapters.filter((_, i) => boxes[i].checked); if (!chosen.length) return; stopPreview(); w.close(); await saveChapters(book.id, result, ebookTitle, chosen); };
+  const unsure = result.chapters.filter((c) => c.sure === false).length;
   const w = sheet('Detected chapters', (close) => [
-    h('p', { id: 'cd-summary' }, result.mode === 'ebook' ? 'Matched ' + result.found + ' of ' + result.of + ' chapters of “' + ebookTitle + '” to the audio.' : 'Split at the clearest pauses into ' + result.found + ' chapters of about 10–40 minutes.'),
-    result.missing && result.missing.length ? h('p', { class: 'muted small', id: 'cd-missing' }, 'Not found (left out): ' + result.missing.slice(0, 6).join(', ') + (result.missing.length > 6 ? '…' : '')) : null,
+    h('p', { id: 'cd-summary' }, result.mode === 'ebook' ? 'Matched ' + result.found + ' of ' + result.of + ' chapters of \u201c' + ebookTitle + '\u201d to clear pauses in the audio.' : 'Split at the clearest pauses into ' + result.found + ' chapters of about 10\u201340 minutes.'),
+    result.missing && result.missing.length ? h('p', { class: 'muted small', id: 'cd-missing' }, 'No clear pause found, so left out: ' + result.missing.slice(0, 6).join(', ') + (result.missing.length > 6 ? '\u2026' : '')) : null,
+    unsure ? h('p', { class: 'muted small', id: 'cd-unsure-note' }, unsure + ' marked ? ' + (unsure === 1 ? 'is' : 'are') + ' not certain and ' + (unsure === 1 ? 'is' : 'are') + ' unticked. Listen with \u25b6 and tick any that are right.') : null,
     extra || null,
-    h('p', { class: 'muted small' }, 'Tap ▶ to hear a few seconds from where a chapter would start. Nothing changes until you tap Accept.' + ((book.chapters || []).length > 1 ? ' Your current ' + book.chapters.length + ' chapters are kept so you can undo.' : '')),
+    h('p', { class: 'muted small' }, 'Tap \u25b6 to hear a few seconds from where a chapter would start. Only ticked chapters are saved, and nothing changes until you tap Accept.' + ((book.chapters || []).length > 1 ? ' Your current ' + book.chapters.length + ' chapters are kept so you can undo.' : '')),
     h('div', { class: 'list', id: 'cd-list' }, rows),
-    h('div', { class: 'row-actions' }, h('button', { class: 'btn primary', id: 'cd-accept', onclick: async () => { stopPreview(); close(); await saveChapters(book.id, result, ebookTitle); } }, 'Accept'), h('button', { class: 'btn', id: 'cd-reject', onclick: () => close() }, 'Cancel'))],
+    h('div', { class: 'row-actions' }, accept, h('button', { class: 'btn', id: 'cd-reject', onclick: () => close() }, 'Cancel'))],
   { tall: true, noFooter: true, onClose: stopPreview });
+  updateBtn();
   return w;
 }
 
