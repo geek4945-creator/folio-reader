@@ -65,7 +65,7 @@ export async function openReader(id, opts = {}) {
     if (!alive()) return;
     loading.done(); mine.ready = true;
     slider.disabled = false;
-    mine.pager = createPager(mine); mine.pager.init();
+    mine.chapterLeft = (info) => chapterLeft(mine, info); mine.pager = createPager(mine); mine.pager.init();
     if (!mine.locReady) generateLocations();
     S.saveBook(await touchOpened(book));
   } catch (e) {
@@ -118,10 +118,16 @@ async function startRendition(cfi) {
     if (c.grabResize) window.removeEventListener('resize', c.grabResize, true);
     c.grabResize = () => { try { const l = r.currentLocation(); if (l && l.start && l.start.cfi) r.__fresh = l.start.cfi; } catch { /* ignore */ } };
     window.addEventListener('resize', c.grabResize, true); window.addEventListener('orientationchange', c.grabResize, true);
+  } else {
+    // v0.5.29: after a resize (Fold 6 folding / unfolding, Chrome window resize) epub.js re-displays the page-start CFI, which can land pages earlier — even in
+    // the previous chapter of the same file. Remember the live place first and go back to it once the new layout has settled.
+    if (c.grabResize) window.removeEventListener('resize', c.grabResize, true);
+    c.grabResize = () => { try { if (c.keepUntil && Date.now() < c.keepUntil) return; if (!c.keepCfi) { const l = r.currentLocation(); if (l && l.start && l.start.cfi) c.keepCfi = l.start.cfi; } if (c.keepCfi) c.keepUntil = Date.now() + 1500; } catch { /* ignore */ } };
+    window.addEventListener('resize', c.grabResize, true);
   }
   r.hooks.content.register((contents) => injectStyle(contents));
   r.hooks.content.register((contents) => wordSetup(contents));
-  r.on('relocated', (loc) => { if (c.rendition !== r) return; c.loc = loc; AN.reposition(); updateProgress(loc); c.pager && c.pager.update(loc); });
+  r.on('relocated', (loc) => { if (c.rendition !== r) return; if (!scrolled && !c.keepUntil && loc.start && loc.start.cfi) c.keepCfi = loc.start.cfi; c.loc = loc; AN.reposition(); updateProgress(loc); c.pager && c.pager.update(loc); });
   r.on('click', onTap);
   let tx = null;
   r.on('touchstart', (e) => { tx = e.changedTouches ? [e.changedTouches[0].screenX, e.changedTouches[0].screenY] : null; });
@@ -134,15 +140,48 @@ async function startRendition(cfi) {
   if (scrolled) {   // keep "Page X of Y" live while scrolling
     const k = r.manager && r.manager.container; let raf = 0;
     let settle = 0;
-    if (k) k.addEventListener('scroll', () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (c.rendition === r && c.pager) c.pager.update(); }); clearTimeout(settle); settle = setTimeout(() => { if (c.rendition === r) syncScrollLoc(); }, 250); }, { passive: true });
+    if (k) k.addEventListener('scroll', () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (c.rendition === r) { c.pager && c.pager.update(); refreshChapterLabel(); } }); clearTimeout(settle); settle = setTimeout(() => { if (c.rendition === r) syncScrollLoc(); }, 250); }, { passive: true });
   }
   if (c.pager) c.pager.settle(300);
+  keepPlaceOnResize(c, r, scrolled);   // v0.5.29: the manager's container exists only once the first page is displayed
   if (cfi && !scrolled) {   // epub.js can land one page early when the saved CFI is the first character of a page
     try { const l = r.currentLocation(); const cmp = new ePub.CFI(); if (l && l.end && cmp.compare(cfi, l.end.cfi) > 0) await r.next(); } catch { /* ignore */ }
   }
 }
+/** v0.5.29: keep the reading place across a viewport resize. Scroll flow: the views are not re-laid-out by epub.js, the text just reflows and the same pixel
+    offset now shows earlier text, so put the place that was at the top back at the top. Pages flow: go back to the place remembered just before the resize. */
+function keepPlaceOnResize(c, r, scrolled) {
+  const k = r.manager && r.manager.container; if (!k || typeof ResizeObserver === 'undefined') return;
+  if (c.sizeWatch) { try { c.sizeWatch.disconnect(); } catch { /* ignore */ } }
+  let w = k.clientWidth, hgt = k.clientHeight, t = 0, anchor = null;
+  const live = () => cur === c && c.rendition === r && !c.closed;
+  const topCfi = () => { try { const l = r.currentLocation(); return l && l.start && l.start.cfi; } catch { return null; } };
+  if (scrolled) {
+    anchor = topCfi();
+    const remember = () => { if (!live() || c.keepUntil) return; const x = topCfi(); if (x) anchor = x; };
+    k.addEventListener('scroll', () => requestAnimationFrame(remember), { passive: true });
+    r.on('relocated', () => setTimeout(remember, 60));
+  }
+  c.sizeWatch = new ResizeObserver(() => {
+    if (!live()) return; const nw = k.clientWidth, nh = k.clientHeight; if (nw === w && nh === hgt) return; w = nw; hgt = nh;
+    const target = scrolled ? anchor : (c.keepUntil && Date.now() < c.keepUntil + 500 ? c.keepCfi : null);
+    if (!target) return;
+    c.keepUntil = Date.now() + 1500;
+    clearTimeout(t);
+    t = setTimeout(async () => {
+      if (!live()) return;
+      try { await r.display(target); } catch { /* ignore */ }
+      await new Promise((res) => setTimeout(res, 250));
+      if (!live()) return;
+      c.keepUntil = 0; if (scrolled) anchor = target;
+      try { const l = r.currentLocation(); if (l && l.start) { c.loc = l; updateProgress(l); } } catch { /* ignore */ }
+      refreshChapterLabel(); c.pager && c.pager.update();
+    }, scrolled ? 150 : 400);
+  });
+  c.sizeWatch.observe(k);
+}
 let swipedAt = 0;
-const onResize = () => { if (cur && cur.pager) cur.pager.settle(500); };
+const onResize = () => { if (cur && cur.pager) cur.pager.settle(500); if (cur) setTimeout(refreshChapterLabel, 700); };
 
 /* ----- word lookup + glossary (v0.5.6) ----- */
 function glossaryCtx() {
@@ -301,6 +340,101 @@ function chapterOf(loc) {
   try { const it = cur.epub.navigation.get(loc.start.href); if (it) return (it.label || '').trim(); } catch { /* ignore */ }
   return '';
 }
+const flatToc = (c) => { const flat = (xs, d = 0) => (xs || []).flatMap((it) => [{ it, depth: d }, ...flat(it.subitems || [], d + 1)]); return flat(c.toc); };
+/** v0.5.29: the chapter shown under the text is the Contents "Current" entry (anchor-aware, read from what is at the top of the screen in Scroll
+    flow). It used to be the table-of-contents entry for the whole file (loc.start.href), which is the FIRST chapter of a file holding several
+    chapters — "Chapter 3" while Contents said "Chapter 5". */
+function currentChapterLabel(c, loc) {
+  try { const list = flatToc(c); const i = currentTocIndex(c, list); if (i >= 0) return (list[i].it.label || '').trim(); if (list.length) return ''; } catch { /* ignore */ }
+  return chapterOf(loc);
+}
+function refreshChapterLabel() { const c = cur; if (!c || !c.loc || !c.label) return; try { const chap = currentChapterLabel(c, c.loc); c.label.textContent = fmtPct(c.progress || 0) + (chap ? ' · ' + chap : ''); c.curChapter = chap; } catch { /* ignore */ } }
+
+/* ----- v0.5.29: where the current chapter ends ----- */
+const tocSecCache = new WeakMap();
+function tocEntries(c) {
+  if (tocSecCache.has(c.toc)) return tocSecCache.get(c.toc);
+  const out = flatToc(c).map(({ it, depth }) => {
+    const [file, frag] = String(it.href || '').split('#'); let sec = null;
+    try { sec = c.epub.spine.get(file) || c.epub.spine.get(it.href); } catch { /* bad href */ }
+    return { label: (it.label || '').trim(), depth, sec: sec ? sec.index : -1, frag: frag ? decodeURIComponent(frag) : '' };
+  });
+  tocSecCache.set(c.toc, out); return out;
+}
+const anchorEl = (doc, frag) => { if (!doc || !frag) return null; try { return doc.getElementById(frag) || doc.getElementsByName(frag)[0] || null; } catch { return null; } };
+const viewOf = (c, idx) => { try { const vs = c.rendition.manager.views; const all = vs.all ? vs.all() : vs._views || []; return all.find((v) => v.section && v.section.index === idx && (v.iframe || v.element.querySelector('iframe'))) || null; } catch { return null; } };
+const docOfView = (v) => { try { const f = v && (v.iframe || v.element.querySelector('iframe')); return f ? f.contentDocument : null; } catch { return null; } };
+/** The entry where the current chapter ends: the next Contents entry at the same (or a shallower) level, so sub-sections don't end a chapter. */
+function chapterEnd(c, list, now) {
+  const d = list[now].depth;
+  for (let j = now + 1; j < list.length; j++) if (list[j].sec >= 0 && list[j].depth <= d) return list[j];
+  return null;   // last chapter: ends at the end of the book
+}
+/** Pages left in the current chapter (null → keep the spine-section figure: front matter, no Contents, chapter end not measurable). */
+function chapterLeft(c, info) {
+  try {
+    if (!c || !c.rendition || !c.toc || !c.toc.length) return null;
+    const list = tocEntries(c); if (!list.length) return null;
+    const now = currentTocIndex(c, flatToc(c)); if (now < 0 || !list[now] || list[now].sec < 0) return null;
+    const end = chapterEnd(c, list, now);
+    const mgr = c.rendition.manager; const n = c.epub.spine.length;
+    const pagesOf = (i) => Math.max(1, info.est(i) || 1);
+    if (info.scrolled) {
+      const cont = mgr.container; const vh = cont.clientHeight || 1; const cr = cont.getBoundingClientRect();
+      const topView = viewOf(c, info.base); if (!topView) return null;
+      let endY;   // distance from the top of the visible area to the end of the chapter, in px
+      if (!end) {   // end of the book: bottom of the last rendered section if it is the last spine item
+        const lv = viewOf(c, n - 1); if (!lv) return null; endY = lv.element.getBoundingClientRect().bottom - cr.top;
+      } else if (!end.frag) {
+        const v = viewOf(c, end.sec);
+        if (v) endY = v.element.getBoundingClientRect().top - cr.top;
+        else {   // not rendered: estimate through the section sizes
+          const tv = topView.element.getBoundingClientRect(); endY = tv.bottom - cr.top; for (let i = info.base + 1; i < end.sec; i++) endY += pagesOf(i) * vh;
+          if (end.sec <= info.base) return null;
+        }
+      } else {
+        const v = viewOf(c, end.sec); const doc = docOfView(v); const el = anchorEl(doc, end.frag);
+        if (v && el) { const f = v.iframe || v.element.querySelector('iframe'); endY = f.getBoundingClientRect().top + el.getBoundingClientRect().top - cr.top; }
+        else if (!v && end.sec > info.base) { const tv = topView.element.getBoundingClientRect(); endY = tv.bottom - cr.top; for (let i = info.base + 1; i < end.sec; i++) endY += pagesOf(i) * vh; }
+        else return null;
+      }
+      return Math.max(0, Math.ceil((endY - vh - 2) / vh));
+    }
+    // paginated
+    const d = info.displayed; if (!d || !d.total) return null;
+    return paginatedLeft(c, info, list, now, end, info.base, info.displayed.page, n);
+  } catch { return null; }
+}
+function paginatedLeft(c, info, list, now, end, idx, cur, n) {
+  const mgr = c.rendition.manager; const d = info.displayed;
+  const pagesOf = (i) => Math.max(1, info.est(i) || 1);
+  // last page (1-based, within its section) that still belongs to the current chapter, and that section
+  let lastSec, lastPage;
+  if (!end) { lastSec = n - 1; lastPage = lastSec === idx ? d.total : pagesOf(lastSec); }
+  else if (!end.frag) { lastSec = end.sec - 1; if (lastSec < idx) return null; lastPage = lastSec === idx ? d.total : pagesOf(lastSec); if (end.sec === idx) return null; }
+  else {
+    lastSec = end.sec;
+    const v = viewOf(c, end.sec); const doc = docOfView(v); const el = anchorEl(doc, end.frag);
+    if (!v || !el) {
+      if (end.sec <= idx) return null;
+      // not rendered: assume the chapter starts at the top of its section → previous section's last page
+      lastSec = end.sec - 1; lastPage = lastSec === idx ? d.total : pagesOf(lastSec);
+    } else {
+      const delta = (mgr.layout && mgr.layout.delta) || mgr.container.clientWidth || 1; const sx = doc.defaultView.scrollX || 0;
+      const r = el.getBoundingClientRect(); const col = Math.floor(Math.max(0, r.left + sx) / delta + 1e-3); const page = col + 1;
+      let above = false;
+      const prev = el.previousElementSibling || (el.parentElement && el.parentElement !== doc.body ? el.parentElement.previousElementSibling : null);
+      if (prev) { for (const q of prev.getClientRects()) { const qc = Math.floor(Math.max(0, q.left + sx) / delta + 1e-3); if (qc === col && q.bottom <= r.top + 2 && q.height > 0) { above = true; break; } } }
+      else above = r.top > 0.2 * ((mgr.layout && mgr.layout.height) || 800);
+      lastPage = above ? page : Math.max(1, page - 1);
+      if (!above && page === 1) { lastSec = end.sec - 1; if (lastSec < idx) return 0; lastPage = lastSec === idx ? d.total : pagesOf(lastSec); }
+    }
+  }
+  let left = 0;
+  if (lastSec === idx) left = lastPage - cur;
+  else { left = d.total - cur; for (let i = idx + 1; i < lastSec; i++) left += pagesOf(i); left += lastPage; }
+  return Math.max(0, Math.round(left));
+}
 function updateProgress(loc, noSave) {
   const c = cur; if (!c) return;
   let p = 0;
@@ -309,7 +443,7 @@ function updateProgress(loc, noSave) {
   if (loc.atEnd) p = 1;
   c.progress = p; ST.activity(c.book, p);   // v0.5.20 reading stats (active time)
   c.slider.value = Math.round(p * 1000);
-  const chap = chapterOf(loc);
+  const chap = currentChapterLabel(c, loc);
   c.label.textContent = fmtPct(p) + (chap ? ' · ' + chap : '');
   c.curChapter = chap;
   refreshBookmarkStar();
@@ -528,7 +662,7 @@ export async function closeReader() {
   if (pdfCurrent()) return closePdf();
   const c = cur; if (!c) return; cur = null; ST.endSession(); closeBubble(); AN.closeSelectionUI(true); AN.disarm(); import('./booksearch.js').then((m) => m.resetSearch()).catch(() => {});
   window.removeEventListener('keydown', keyNav); document.removeEventListener('visibilitychange', onHide); window.removeEventListener('resize', onResize);
-  c.closed = true; c.pager && c.pager.stop(); if (c.grabResize) { window.removeEventListener('resize', c.grabResize, true); window.removeEventListener('orientationchange', c.grabResize, true); }
+  c.closed = true; c.pager && c.pager.stop(); if (c.sizeWatch) { try { c.sizeWatch.disconnect(); } catch { /* ignore */ } } if (c.grabResize) { window.removeEventListener('resize', c.grabResize, true); window.removeEventListener('orientationchange', c.grabResize, true); }
   cur = c; try { await savePosition(); } catch { /* ignore */ } cur = null;
   try { c.rendition && c.rendition.destroy(); } catch { /* ignore */ }
   try { c.epub && c.epub.destroy(); } catch { /* ignore */ }

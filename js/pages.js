@@ -126,6 +126,8 @@ export function createPager(c) {
     const at = base; let before = 0; for (let i = 0; i < at; i++) before += est(i);
     let after = 0; for (let i = at + 1; i < n; i++) after += est(i);
     if (!chars) return { left, curPage, curTotal, unknown: true };
+    // v0.5.29: "pages left in chapter" follows the Contents chapter (anchors included), not the end of the spine file
+    if (c.chapterLeft) { const cl = c.chapterLeft({ scrolled: scrolled(), base: at, displayed: loc.start.displayed, est }); if (cl != null) left = cl; }
     return { page: before + curPage, total: before + curTotal + after, left };
   }
   function update(loc) {
