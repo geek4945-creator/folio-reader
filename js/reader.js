@@ -116,7 +116,9 @@ async function startRendition(cfi) {
     };
     // epub.js debounces the resize, so this runs first: remember where the reader really is right now (see above)
     if (c.grabResize) window.removeEventListener('resize', c.grabResize, true);
-    c.grabResize = () => { try { const l = r.currentLocation(); if (l && l.start && l.start.cfi) r.__fresh = l.start.cfi; } catch { /* ignore */ } };
+    // v0.5.30 (Fold 6): currentLocation() re-measures the stage (updateLayout), so epub.js's own resize 50 ms later saw "same size" and never
+    // rebuilt the chapter views — they stayed locked at the old screen width. Put the previous stage size back so that resize still rebuilds them.
+    c.grabResize = () => { try { const m = r.manager, prev = m && m._stageSize; const l = r.currentLocation(); if (m && prev && m._stageSize && Math.abs(m._stageSize.width - prev.width) > 24) m._stageSize = prev; if (l && l.start && l.start.cfi) r.__fresh = l.start.cfi; } catch { /* ignore */ } };
     window.addEventListener('resize', c.grabResize, true); window.addEventListener('orientationchange', c.grabResize, true);
   } else {
     // v0.5.29: after a resize (Fold 6 folding / unfolding, Chrome window resize) epub.js re-displays the page-start CFI, which can land pages earlier — even in
@@ -154,6 +156,9 @@ function keepPlaceOnResize(c, r, scrolled) {
   const k = r.manager && r.manager.container; if (!k || typeof ResizeObserver === 'undefined') return;
   if (c.sizeWatch) { try { c.sizeWatch.disconnect(); } catch { /* ignore */ } }
   let w = k.clientWidth, hgt = k.clientHeight, t = 0, anchor = null;
+  let inputAt = 0;   // v0.5.30: last touch / wheel / key from the reader, so a late re-display never pulls back someone who kept scrolling
+  const watchInput = (d) => { if (!d || d.__foldInput) return; d.__foldInput = true; for (const ev of ['touchstart', 'touchmove', 'wheel', 'keydown']) d.addEventListener(ev, () => { inputAt = Date.now(); }, { passive: true, capture: true }); };
+  watchInput(document); r.hooks.content.register((ct) => watchInput(ct && ct.document)); try { r.getContents().forEach((ct) => watchInput(ct.document)); } catch { /* ignore */ }
   const live = () => cur === c && c.rendition === r && !c.closed;
   const topCfi = () => { try { const l = r.currentLocation(); return l && l.start && l.start.cfi; } catch { return null; } };
   if (scrolled) {
@@ -163,14 +168,24 @@ function keepPlaceOnResize(c, r, scrolled) {
     r.on('relocated', () => setTimeout(remember, 60));
   }
   c.sizeWatch = new ResizeObserver(() => {
-    if (!live()) return; const nw = k.clientWidth, nh = k.clientHeight; if (nw === w && nh === hgt) return; w = nw; hgt = nh;
+    if (!live()) return; const nw = k.clientWidth, nh = k.clientHeight; if (nw === w && nh === hgt) return;
+    const widthChanged = Math.abs(nw - w) > 24; w = nw; hgt = nh;   // v0.5.30: only a real width change (fold / unfold / rotation) — a few px (e.g. scrollbar) is not
+    if (scrolled && !widthChanged) return;   // v0.5.30: height-only change (address bar / keyboard) — views aren't rebuilt, leave the scroll position alone
     const target = scrolled ? anchor : (c.keepUntil && Date.now() < c.keepUntil + 500 ? c.keepCfi : null);
     if (!target) return;
-    c.keepUntil = Date.now() + 1500;
+    c.keepUntil = Date.now() + 1500; const resizedAt = Date.now();
     clearTimeout(t);
     t = setTimeout(async () => {
       if (!live()) return;
+      // v0.5.30 fallback: a chapter view still locked at the old width → make epub.js lay the views out again at the current size
+      if (scrolled) { try { const m = r.manager, vs = (m.views && m.views.displayed && m.views.displayed()) || []; if (vs.some((v) => Math.abs(v.element.getBoundingClientRect().width - k.clientWidth) > 24)) { m._stageSize = undefined; r.resize(); } } catch { /* ignore */ } }
       try { await r.display(target); } catch { /* ignore */ }
+      if (scrolled) {
+        // v0.5.30: the rebuilt views fill in neighbouring sections after this display() and the scroll offset drifts; once they have settled, go back to the saved place again
+        await new Promise((res) => setTimeout(res, 700));
+        // only after a width change (fold / unfold / rotation), and not if the reader touched, wheeled or pressed a key since the resize
+        if (live() && widthChanged && inputAt < resizedAt) { try { await r.display(target); } catch { /* ignore */ } }
+      }
       await new Promise((res) => setTimeout(res, 250));
       if (!live()) return;
       c.keepUntil = 0; if (scrolled) anchor = target;
